@@ -155,7 +155,8 @@ final class ClipboardHistoryStore {
         }.first
     }
 
-    func page(query needle: String, filter: ClipFilter, pinnedFirst: Bool, limit: Int, offset: Int) throws -> [ClipItem] {
+    func page(query needle: String, filter: ClipFilter, pinnedFirst: Bool, limit: Int, offset: Int,
+              onlyPinned: Bool = false) throws -> [ClipItem] {
         let kind: String
         switch filter {
         case .all: kind = "1"
@@ -166,10 +167,12 @@ final class ClipboardHistoryStore {
         case .file: kind = "kind='file'"
         case .color: kind = "kind='color'"
         }
+        // Shortcut lookups must not search unpinned bodies just to discard their rows.
+        let pin = onlyPinned && filter != .pinned ? " AND pinned=1" : ""
         let search = needle.isEmpty ? "" : " AND (clip_contains(preview,?1) OR clip_contains(body,?1) OR clip_contains(color,?1))"
         let bindings: [Value] = (needle.isEmpty ? [] : [.text(needle)]) + [.int(limit), .int(offset)]
         let order = (pinnedFirst ? "pinned DESC, " : "") + Self.newest
-        return try query("SELECT \(Self.columns) FROM clips WHERE \(kind)\(search) ORDER BY \(order) LIMIT ? OFFSET ?", bindings) {
+        return try query("SELECT \(Self.columns) FROM clips WHERE \(kind)\(pin)\(search) ORDER BY \(order) LIMIT ? OFFSET ?", bindings) {
             try Self.item($0, full: false)
         }
     }

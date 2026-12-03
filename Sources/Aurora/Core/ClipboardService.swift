@@ -240,8 +240,9 @@ final class ClipboardService: ObservableObject {
                     let reader = try ClipboardHistoryStore(url: url, readOnly: true)
                     return try reader.withCancellableRead(cancellation) {
                         let rows = try reader.page(query: query, filter: filter, pinnedFirst: pinnedFirst, limit: limit, offset: offset)
-                        let pinned = includePinned ? try reader.page(query: query, filter: filter, pinnedFirst: true, limit: 9, offset: 0) : []
-                        return (rows, Array(pinned.prefix(while: \.pinned)))
+                        let pinned = includePinned ? try reader.page(query: query, filter: filter, pinnedFirst: true,
+                                                                     limit: 9, offset: 0, onlyPinned: true) : []
+                        return (rows, pinned)
                     }
                 }
             }

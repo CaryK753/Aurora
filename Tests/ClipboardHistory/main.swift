@@ -207,3 +207,5 @@ MainActor.assumeIsolated {
           service.historyCount == 2 && service.pinnedCount == 1 && service.rtfData(for: rich) == rtf)
     service.setEnabled(false)
 }
+
+try MainActor.assumeIsolated { try checkSearchPaging(in: directory) }
