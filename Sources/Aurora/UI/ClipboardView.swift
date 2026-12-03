@@ -19,6 +19,7 @@ struct ClipboardView: View {
     @State private var hasNextPage = false
     @State private var pinnedRows: [ClipItem] = []
     @State private var shortcuts: [UUID: Int] = [:]
+    @State private var searchDebounce = ClipboardSearchDebounce()
     private let pageSize = 30
 
     private struct PageRequest: Equatable {
@@ -26,6 +27,9 @@ struct ClipboardView: View {
         let filter: ClipFilter
         let page: Int
         let revision: Int
+    }
+    private var pageRequest: PageRequest {
+        PageRequest(query: service.query, filter: service.filter, page: page, revision: service.historyRevision)
     }
     @State private var shortcutMonitor: Any?
 
@@ -35,6 +39,7 @@ struct ClipboardView: View {
     }
 
     var body: some View {
+        let request = pageRequest
         ZStack {
             VStack(spacing: 10) {
                 toolbar
@@ -69,12 +74,13 @@ struct ClipboardView: View {
         }
         .onChange(of: service.query) { _, _ in page = 0; pinnedRows = []; shortcuts = [:] }
         .onChange(of: service.filter) { _, _ in page = 0; pinnedRows = []; shortcuts = [:] }
-        .task(id: PageRequest(query: service.query, filter: service.filter, page: page, revision: service.historyRevision)) {
-            if !service.query.isEmpty {
-                do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
+        .task(id: request) {
+            guard !Task.isCancelled, request == pageRequest else { return }
+            if let deadline = searchDebounce.deadline(for: request.query) {
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             }
-            guard !Task.isCancelled else { return }
-            await loadPage()
+            guard !Task.isCancelled, request == pageRequest else { return }
+            await loadPage(request)
         }
     }
 
@@ -176,15 +182,11 @@ struct ClipboardView: View {
 
     // MARK: - 列表
 
-    private func loadPage() async {
-        let requestedPage = page
-        let query = service.query
-        let filter = service.filter
-        let revision = service.historyRevision
-        let result = await service.summaries(query: query, filter: filter, limit: pageSize + 1,
+    private func loadPage(_ request: PageRequest) async {
+        let requestedPage = request.page
+        let result = await service.summaries(query: request.query, filter: request.filter, limit: pageSize + 1,
                                              offset: requestedPage * pageSize, includePinned: requestedPage > 0)
-        guard !Task.isCancelled, page == requestedPage, service.query == query,
-              service.filter == filter, service.historyRevision == revision else { return }
+        guard !Task.isCancelled, request == pageRequest else { return }
         if result.rows.isEmpty && requestedPage > 0 {
             page -= 1
             return

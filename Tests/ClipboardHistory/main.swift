@@ -1,3 +1,4 @@
+import SQLite3
 import AppKit
 
 let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
@@ -34,6 +35,21 @@ do {
     let reader = try ClipboardHistoryStore(url: sqlite, readOnly: true)
     try check("read-only background connection sees committed WAL and can search full text",
               reader.page(query: "öMEGA-3", filter: .text, pinnedFirst: true, limit: 9, offset: 0).map(\.id) == [old[6].id])
+    let cancelled = ClipboardHistoryStore.ReadCancellation()
+    cancelled.cancel()
+    var entered = false
+    do { try reader.withCancellableRead(cancelled) { entered = true } } catch is CancellationError {}
+    check("a cancelled queued search never starts the read", !entered)
+    let active = ClipboardHistoryStore.ReadCancellation()
+    var interrupted = false
+    do {
+        try reader.withCancellableRead(active) {
+            active.cancel() // after the progress handler was installed
+            _ = try reader.page(query: "not present", filter: .all, pinnedFirst: true, limit: 30, offset: 0)
+        }
+    } catch let e as ClipboardHistoryStore.StorageError { interrupted = e.code == SQLITE_INTERRUPT }
+    try check("SQLite interrupts an active read without poisoning later reads or the writer",
+              interrupted && reader.page(query: "", filter: .all, pinnedFirst: false, limit: 1, offset: 0).count == 1 && db.stats().count == 9)
     var rejectedWrite = false
     do { _ = try reader.clear(keepPinned: false) } catch { rejectedWrite = true }
     try check("read-only connection rejects mutations", rejectedWrite && db.stats().count == 9)
@@ -98,7 +114,13 @@ MainActor.assumeIsolated {
         defaults.removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: support)
     }
-    let service = ClipboardService(pasteboard: board, defaults: defaults, supportDirectory: support)
+    let target = DispatchQueue(label: "test.clipboard.write-gate")
+    let service = ClipboardService(pasteboard: board, defaults: defaults, supportDirectory: support, captureTarget: target)
+    func waitFor(_ predicate: () -> Bool) {
+        let deadline = Date(timeIntervalSinceNow: 4)
+        while !predicate(), Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+        precondition(predicate(), "timed out waiting for a FIFO clipboard commit")
+    }
     service.setEnabled(false)
     board.clearContents()
     board.setString("paused copy", forType: .string)
@@ -115,10 +137,78 @@ MainActor.assumeIsolated {
                                   samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
                                   bytesPerRow: 16, bitsPerPixel: 32)!
     let png = bitmap.representation(using: .png, properties: [:])!
-    board.clearContents()
-    board.setData(png, forType: .png)
-    check("existing PNG bytes are preserved", ClipboardService.imagePNG(from: board) == png)
-    board.clearContents()
-    board.setData(bitmap.tiffRepresentation!, forType: .tiff)
-    check("TIFF clipboard images still convert to PNG", ClipboardService.imagePNG(from: board)?.starts(with: [137, 80, 78, 71]) == true)
+    service.setEnabled(true)
+    check("start capture tests with empty history", service.clearAll())
+    service.dedupe = false
+    target.suspend()
+    board.clearContents(); board.setData(png, forType: .png); service.poll()
+    board.clearContents(); board.setString("middle", forType: .string); service.poll()
+    board.clearContents(); board.setData(bitmap.tiffRepresentation!, forType: .tiff); service.poll()
+    board.clearContents(); board.setString("latest", forType: .string); service.poll()
+    check("no image write or overtaking text commit on main while worker is blocked", service.historyCount == 0)
+    target.resume()
+    waitFor { service.recentItems.first?.text == "latest" }
+    let all = service.recentItems
+    let pendingImage = all.first { $0.kind == .image }!
+    let savedImage = try! Data(contentsOf: service.imageURL(for: pendingImage)!)
+    check("TIFF-only capture becomes a readable PNG", savedImage.starts(with: [137, 80, 78, 71]) && NSBitmapImageRep(data: savedImage)?.pixelsWide == 4)
+    let first = all.last!
+    check("existing PNG bytes are preserved on disk", first.kind == .image && (try? Data(contentsOf: service.imageURL(for: first)!)) == png)
+    check("mixed images and text preserve FIFO order", all.map(\.kind) == [.text, .image, .text, .image] && all[2].text == "middle")
+    // When the encoder produces byte-identical PNGs, dedupe promotes the newer matching image.
+    let digestMatch = all.first { $0.kind == .image && $0.digest == first.digest }!
+    service.dedupe = true
+    board.clearContents(); board.setData(png, forType: .png); service.poll()
+    waitFor { service.recentItems.first?.copies == 2 }
+    let names = try! FileManager.default.contentsOfDirectory(atPath: support.appendingPathComponent("clips").path)
+    check("PNG duplicate promotes the same record and discards the spare attachment", service.recentItems.first?.id == digestMatch.id && names.count == 2)
+
+    target.suspend()
+    board.clearContents(); board.setData(png, forType: .png); service.poll()
+    let frontier = service.historyCount
+    for n in 0..<7 {
+        board.clearContents(); board.setString("queued-\(n)", forType: .string); service.poll()
+    }
+    target.resume()
+    waitFor { service.recentItems.first?.text == "queued-6" }
+    check("a burst behind a blocked image retains every observed copy", service.historyCount == frontier + 7)
+    target.suspend()
+    board.clearContents(); board.setData(bitmap.tiffRepresentation!, forType: .tiff); service.poll()
+    // Allow the MainActor task to submit its attached work to the suspended queue.
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+    check("clear succeeds with unfinished capture", service.clearAll())
+    board.clearContents(); board.setString("after clear", forType: .string); service.poll()
+    target.resume()
+    waitFor { service.recentItems.first?.text == "after clear" }
+    let remaining = try! FileManager.default.contentsOfDirectory(atPath: support.appendingPathComponent("clips").path)
+    check("old work cannot resurrect a cleared image or leave an orphan", service.historyCount == 1 && remaining.isEmpty)
+
+    board.clearContents(); board.setData(Data([1,2,3]), forType: .tiff); board.setString("fallback", forType: .string); service.poll()
+    check("invalid TIFF falls back to text from the same copy", service.recentItems.first?.text == "fallback")
+    board.clearContents(); board.setData(png, forType: .png); board.setData(Data(), forType: .init("org.nspasteboard.ConcealedType")); service.poll()
+    service.ignoreNextCopy = true
+    board.clearContents(); board.setData(png, forType: .png); service.poll()
+    board.clearContents(); board.setString("sentinel", forType: .string); service.poll()
+    waitFor { service.recentItems.first?.text == "sentinel" }
+    check("confidential and ignored copies are excluded before creating attachment work", service.historyCount == 3 && service.recentItems.allSatisfy { $0.kind != .image })
+    let rtf = Data(#"{\rtf1\ansi original rich text}"#.utf8)
+    board.clearContents(); board.setData(rtf, forType: .rtf); board.setString("original rich text", forType: .string); service.poll()
+    waitFor { service.recentItems.first?.kind == .rich }
+    let rich = service.recentItems[0]
+    check("rich-text fallback writes the original RTF bytes and plain text", service.rtfData(for: rich) == rtf && rich.text == "original rich text")
+    service.togglePin(rich)
+    target.suspend()
+    board.clearContents(); board.setData(png, forType: .png); service.poll()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+    check("clear unpinned succeeds while attachment work is blocked", service.clearUnpinned())
+    board.clearContents(); board.setString("after unpinned clear", forType: .string); service.poll()
+    target.resume(); waitFor { service.recentItems.first?.text == "after unpinned clear" }
+    check("clear unpinned keeps the pinned RTF, skips the older image, and admits later copies",
+          service.historyCount == 2 && service.pinnedCount == 1 && service.rtfData(for: rich) == rtf)
+    service.setEnabled(false)
 }
+
+try MainActor.assumeIsolated { try checkSearchPaging(in: directory) }
+try MainActor.assumeIsolated { try checkRichCapture(in: directory) }
+
+try checkParagraphHTML()

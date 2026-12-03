@@ -33,6 +33,9 @@ final class BackgroundSnapshot<Input: Sendable, Value: Sendable> {
         }
         return true
     }
+    /// An active read may finish, but no previously queued replacement should start.
+    func discardPending() { pending = nil }
+
     /// Invalidate a stale in-flight result and keep at most the newest replacement.
     func requestLatest(_ input: Input, _ completion: @escaping @MainActor (Value) -> Void) {
         if !request(input, completion) { pending = (input, completion) }

@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 func readCounters() -> ProcessCPUCounters {
     var ticks: UInt64 = 0, startedAt: UInt64 = 0
@@ -219,3 +220,38 @@ MainActor.assumeIsolated {
     precondition(vpnReads.current == count)
     print("PASS: VPN reads only on visible overview, refreshes by TTL, skips unchanged publications")
 }
+
+MainActor.assumeIsolated {
+    let image = CGContext(data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 8,
+                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+    let gate = DispatchSemaphore(value: 0)
+    let composed = Locked<[String]>([])
+    let renderer = EditorFrameRenderer { image, frame in
+        precondition(!Thread.isMainThread)
+        composed.update { $0.append(frame.id) }
+        if ["first", "closing"].contains(frame.id) { precondition(gate.wait(timeout: .now() + 4) == .success) }
+        return image
+    }
+    var published = [String]()
+    @MainActor func select(_ id: String) {
+        renderer.submit(image, frame: .init(id: id), ticket: renderer.begin()) { _ in
+            precondition(Thread.isMainThread); published.append(id)
+        }
+    }
+    let staleDownload = renderer.begin()
+    select("first"); waitUntil { composed.current == ["first"] }
+    select("middle"); select("newest")
+    renderer.submit(image, frame: .init(id: "late-download"), ticket: staleDownload) { _ in preconditionFailure("late download won") }
+    gate.signal()
+    waitUntil { published == ["newest"] }
+    precondition(composed.current == ["first", "newest"])
+    print("PASS: frame composition is off-main; superseded clicks and delayed downloads cannot replace the editor")
+    select("closing"); waitUntil { composed.current.last == "closing" }; select("pending")
+    renderer.invalidate() // window close or a canvas edit, while one job runs and another is pending
+    gate.signal()
+    select("reopened"); waitUntil { published.last == "reopened" }
+    precondition(published == ["newest","reopened"] && !composed.current.contains("pending"))
+    print("PASS: invalidated frame renders cannot reopen a closed editor or discard newer edits")
+}
+
+try MainActor.assumeIsolated { try checkEditorPNGSaves() }

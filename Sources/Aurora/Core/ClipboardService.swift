@@ -9,7 +9,6 @@
 import AppKit
 import Carbon.HIToolbox
 import Combine
-import CryptoKit
 import ImageIO
 
 enum ClipKind: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -201,6 +200,15 @@ final class ClipboardService: ObservableObject {
     private var resettingSettings = false
     private let historyURL: URL
     private let historyReads = DispatchQueue(label: "aurora.clipboard.page", qos: .utility)
+    // Browsing/clearing need not wait for a different consumer's legitimate full-text scan,
+    // or even for the current row's localized string comparison to return.
+    private let historySearches = DispatchQueue(label: "aurora.clipboard.search", qos: .utility)
+    private let captureWrites: DispatchQueue
+    // A single FIFO worker bounds decode/write concurrency to one; never skip or merge
+    // a pasteboard change already observed by the poller, even while a previous image is slow.
+    private var captureTail: Task<Void, Never>?
+    private var captureSequence: UInt64 = 0
+    private var captureGeneration: UInt64 = 0
     private let imageDir: URL
     private let rtfDir: URL
     private let thumbnailReads = DispatchQueue(label: "aurora.clipboard.thumbnail", qos: .utility)
@@ -219,16 +227,27 @@ final class ClipboardService: ObservableObject {
 
     func summaries(query: String, filter: ClipFilter, pinnedFirst: Bool = true,
                    limit: Int = 30, offset: Int = 0, includePinned: Bool = false) async -> (rows: [ClipItem], pinned: [ClipItem]) {
-        guard store != nil else { return ([], []) }
+        guard store != nil, !Task.isCancelled else { return ([], []) }
         let url = historyURL
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let result = await readInBackground(on: historyReads) {
-            Result {
-                let reader = try ClipboardHistoryStore(url: url, readOnly: true)
-                let rows = try reader.page(query: query, filter: filter, pinnedFirst: pinnedFirst, limit: limit, offset: offset)
-                let pinned = includePinned ? try reader.page(query: query, filter: filter, pinnedFirst: true, limit: 9, offset: 0) : []
-                return (rows, Array(pinned.prefix(while: \.pinned)))
+        let queue = query.isEmpty ? historyReads : historySearches
+        let cancellation = ClipboardHistoryStore.ReadCancellation()
+        let result = await withTaskCancellationHandler {
+            await readInBackground(on: queue) {
+                Result {
+                    // A cancelled queued read must not open the DB; an active scan also yields its queue.
+                    guard !cancellation.isCancelled else { throw CancellationError() }
+                    let reader = try ClipboardHistoryStore(url: url, readOnly: true)
+                    return try reader.withCancellableRead(cancellation) {
+                        let rows = try reader.page(query: query, filter: filter, pinnedFirst: pinnedFirst, limit: limit, offset: offset)
+                        let pinned = includePinned ? try reader.page(query: query, filter: filter, pinnedFirst: true,
+                                                                     limit: 9, offset: 0, onlyPinned: true) : []
+                        return (rows, pinned)
+                    }
+                }
             }
+        } onCancel: {
+            cancellation.cancel()
         }
         guard !Task.isCancelled else { return ([], []) }
         switch result {
@@ -237,7 +256,9 @@ final class ClipboardService: ObservableObject {
         }
     }
 
-    init(pasteboard: NSPasteboard = .general, defaults: UserDefaults = .standard, supportDirectory: URL? = nil) {
+    init(pasteboard: NSPasteboard = .general, defaults: UserDefaults = .standard, supportDirectory: URL? = nil,
+         captureTarget: DispatchQueue? = nil) {
+        self.captureWrites = DispatchQueue(label: "aurora.clipboard.attachments", qos: .utility, target: captureTarget)
         self.pasteboard = pasteboard
         self.defaults = defaults
         let support = supportDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -319,7 +340,8 @@ final class ClipboardService: ObservableObject {
         }
     }
 
-    private func poll() {
+    func poll() {
+        guard isEnabled, moduleEnabled else { return }
         let secure = IsSecureEventInputEnabled()
         if secure != isPausedBySecureInput { isPausedBySecureInput = secure }
         guard !secure else {
@@ -327,12 +349,13 @@ final class ClipboardService: ObservableObject {
             lastChangeCount = pasteboard.changeCount
             return
         }
-        guard pasteboard.changeCount != lastChangeCount else { return }
-        lastChangeCount = pasteboard.changeCount
-        capture(from: pasteboard)
+        let change = pasteboard.changeCount
+        guard change != lastChangeCount else { return }
+        lastChangeCount = change
+        capture(from: pasteboard, change: change)
     }
 
-    private func capture(from pasteboard: NSPasteboard) {
+    private func capture(from pasteboard: NSPasteboard, change: Int) {
         let app = NSWorkspace.shared.frontmostApplication
         let bundle = app?.bundleIdentifier ?? ""
         let sourceName = app?.localizedName ?? ""
@@ -347,115 +370,79 @@ final class ClipboardService: ObservableObject {
             return
         }
 
-        // 文件
+        let date = Date()
+        func snapshot(_ kind: ClipKind, text: String = "", bytes: Int = 0,
+                      attachment: ClipboardCapture.Attachment? = nil) -> ClipboardCapture {
+            ClipboardCapture(item: ClipItem(kind: kind, text: text, date: date,
+                                            source: sourceName, sourceBundle: bundle, byteCount: bytes), attachment: attachment)
+        }
+        // Preserve file > image > color > rich/plain text precedence.
         if captureFiles {
             let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-            if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
-               !urls.isEmpty {
-                insert(
-                    kind: .file,
-                    text: urls.map(\.path).joined(separator: "\n"),
-                    byteCount: urls.reduce(0) { $0 + ($1 as NSURL).fileSize },
-                    source: sourceName,
-                    bundle: bundle
-                )
+            if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL], !urls.isEmpty {
+                enqueue(snapshot(.file, text: urls.map(\.path).joined(separator: "\n"),
+                                 bytes: urls.reduce(0) { $0 + ($1 as NSURL).fileSize }), change: change)
                 return
             }
         }
 
-        // 图片
-        if captureImages, let png = Self.imagePNG(from: pasteboard) {
-            let name = "\(UUID().uuidString).png"
-            let url = imageDir.appendingPathComponent(name)
-            guard (try? png.write(to: url)) != nil else { return }
-            insert(
-                kind: .image,
-                imageFile: name,
-                byteCount: png.count,
-                source: sourceName,
-                bundle: bundle,
-                digest: sha256(png)
-            )
-            return
+        func textSnapshot() -> ClipboardTextSnapshot? {
+            ClipboardTextSnapshot(from: pasteboard, captureText: captureText, ignoring: ignoredPatterns)
         }
-
-        // 颜色（NSColor 面板 / 拾色器复制出来的）
-        if let colors = pasteboard.readObjects(forClasses: [NSColor.self]) as? [NSColor],
-           let color = colors.first?.usingColorSpace(.sRGB) {
-            let hex = color.hexString
-            insert(
-                kind: .color,
-                text: hex,
-                colorHex: hex,
-                byteCount: 0,
-                source: sourceName,
-                bundle: bundle
-            )
-            return
+        if captureImages, let image = ClipboardCapture.Attachment.image(from: pasteboard) {
+            var fallback: ClipboardTextSnapshot?
+            if case .tiff = image, !types.isDisjoint(with: [.string, .rtf, .html, .color]) {
+                fallback = textSnapshot()
+            }
+            enqueue(snapshot(.image, attachment: image), change: change, fallback: fallback)
+        } else if let clip = textSnapshot()?.capture(item: snapshot(.text).item) {
+            enqueue(clip, change: change)
         }
-
-        guard captureText else { return }
-
-        // 富文本：RTF 优先，其次把 HTML 转成 RTF 存一份
-        var rtfData = pasteboard.data(forType: .rtf)
-        if rtfData == nil,
-           let html = pasteboard.data(forType: .html),
-           let attributed = NSAttributedString(html: html, documentAttributes: nil),
-           attributed.length > 0 {
-            let range = NSRange(location: 0, length: attributed.length)
-            rtfData = attributed.rtf(from: range, documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
-        }
-
-        let attributedText = rtfData
-            .flatMap { NSAttributedString(rtf: $0, documentAttributes: nil)?.string }
-        var plain = pasteboard.string(forType: .string) ?? attributedText ?? ""
-        plain = plain.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !plain.isEmpty else { return }
-        guard !matchesIgnoredPattern(plain) else { return }
-
-        if let rtfData, rtfData.count > 0 {
-            let name = "\(UUID().uuidString).rtf"
-            let url = rtfDir.appendingPathComponent(name)
-            guard (try? rtfData.write(to: url)) != nil else { return }
-            insert(
-                kind: .rich,
-                text: plain,
-                rtfFile: name,
-                byteCount: rtfData.count + plain.utf8.count,
-                source: sourceName,
-                bundle: bundle
-            )
-            return
-        }
-
-        let isLink = plain.hasPrefix("http://") || plain.hasPrefix("https://")
-        insert(
-            kind: isLink ? .link : .text,
-            text: plain,
-            byteCount: plain.utf8.count,
-            source: sourceName,
-            bundle: bundle
-        )
     }
 
-    private func insert(
-        kind: ClipKind,
-        text: String = "",
-        imageFile: String? = nil,
-        rtfFile: String? = nil,
-        colorHex: String? = nil,
-        byteCount: Int,
-        source: String,
-        bundle: String,
-        digest: String = ""
-    ) {
-        let item = ClipItem(kind: kind, text: text, imageFile: imageFile, rtfFile: rtfFile, colorHex: colorHex,
-                            source: source, sourceBundle: bundle, byteCount: byteCount, digest: digest)
-        let pending = ClipboardHistoryStore.Attachment(image: imageFile, rtf: rtfFile)
+    private func enqueue(_ clip: ClipboardCapture, change: Int, fallback: ClipboardTextSnapshot? = nil) {
+        // A lazy provider may change ownership during a read. Revalidate the original change,
+        // not merely the current poller's state, before admitting bytes to the history.
+        guard store != nil, pasteboard.changeCount == change, lastChangeCount == change else { return }
+        if clip.attachment == nil, captureTail == nil {
+            record(clip.item, deduplicate: dedupe)
+            return
+        }
+        let previous = captureTail, generation = captureGeneration, deduplicate = dedupe
+        captureSequence &+= 1
+        let sequence = captureSequence
+        captureTail = Task { @MainActor in
+            if let previous { await previous.value }
+            defer { if sequence == captureSequence { captureTail = nil } }
+            guard generation == captureGeneration else { return }
+            var result = await prepare(clip)
+            if case .success(nil) = result, generation == captureGeneration,
+               let alternate = fallback?.capture(item: clip.item) {
+                result = await prepare(alternate)
+            }
+            switch result {
+            case .success(let item?):
+                if generation == captureGeneration { record(item, deduplicate: deduplicate) }
+                else { removeFiles(.init(image: item.imageFile, rtf: item.rtfFile)) }
+            case .failure where generation == captureGeneration: reportStorageError()
+            default: break
+            }
+        }
+    }
+
+    private func prepare(_ clip: ClipboardCapture) async -> Result<ClipItem?, Error> {
+        guard clip.attachment != nil else { return .success(clip.item) }
+        return await readInBackground(on: captureWrites) { [imageDir, rtfDir] in
+            Result { try autoreleasepool { try clip.prepare(imageDir: imageDir, rtfDir: rtfDir) } }
+        }
+    }
+
+    private func record(_ item: ClipItem, deduplicate: Bool) {
+        let pending = ClipboardHistoryStore.Attachment(image: item.imageFile, rtf: item.rtfFile)
         guard let store else { removeFiles(pending); return }
         let change: (duplicate: Bool, removed: [ClipboardHistoryStore.Attachment])
         do {
-            change = try store.record(item, dedupe: dedupe, limit: limit)
+            change = try store.record(item, dedupe: deduplicate, limit: limit)
         } catch {
             removeFiles(pending)
             reportStorageError()
@@ -464,16 +451,6 @@ final class ClipboardService: ObservableObject {
         if change.duplicate { removeFiles(pending) }
         for attachment in change.removed { removeFiles(attachment) }
         do { try refreshHistory(store) } catch { reportStorageError() }
-    }
-
-    private func matchesIgnoredPattern(_ text: String) -> Bool {
-        for pattern in ignoredPatterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-            if regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
-                return true
-            }
-        }
-        return false
     }
 
     // MARK: - 操作
@@ -546,14 +523,19 @@ final class ClipboardService: ObservableObject {
 
     @discardableResult
     func clearUnpinned() -> Bool {
-        guard let store else { return false }
-        return changeHistory { try store.clear(keepPinned: true) }
+        clearHistory(keepPinned: true)
     }
 
     @discardableResult
     func clearAll() -> Bool {
+        clearHistory(keepPinned: false)
+    }
+
+    private func clearHistory(keepPinned: Bool) -> Bool {
         guard let store else { return false }
-        return changeHistory { try store.clear(keepPinned: false) }
+        guard changeHistory({ try store.clear(keepPinned: keepPinned) }) else { return false }
+        captureGeneration &+= 1 // pre-clear jobs must not resurrect rows or orphan attachments
+        return true
     }
 
     func updateText(_ text: String, for item: ClipItem) {
@@ -670,21 +652,6 @@ final class ClipboardService: ObservableObject {
         if let file = attachment.rtf, (file as NSString).lastPathComponent == file, !file.isEmpty {
             try? FileManager.default.removeItem(at: rtfDir.appendingPathComponent(file))
         }
-    }
-
-    static func imagePNG(from pasteboard: NSPasteboard) -> Data? {
-        if let png = pasteboard.data(forType: .png),
-           let source = CGImageSourceCreateWithData(png as CFData, nil),
-           CGImageSourceGetType(source) as String? == "public.png", CGImageSourceGetCount(source) > 0 {
-            return png
-        }
-        guard let tiff = pasteboard.data(forType: .tiff),
-              let bitmap = NSBitmapImageRep(data: tiff) else { return nil }
-        return bitmap.representation(using: .png, properties: [:])
-    }
-
-    private func sha256(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: - 持久化

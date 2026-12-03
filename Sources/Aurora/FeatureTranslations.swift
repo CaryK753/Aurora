@@ -100,6 +100,7 @@ enum FeatureTranslations {
         "%@ 已保存到「影片 › Aurora Recordings」。": "%@ was saved to Movies › Aurora Recordings.",
         "录制失败": "Recording failed",
         "截图已保存": "Screenshot saved",
+        "截图保存失败": "Screenshot save failed",
         "休息时间结束": "Break time is over",
         "Aurora 已恢复正常休眠策略。": "Aurora restored the normal sleep policy.",
         "一站式 Mac 优化与增强工具：显示、鼠标、触控板、键盘、剪贴板、声音、节能，以及截图、录屏与动态壁纸，全部收进菜单栏。": "An all-in-one Mac utility — display, mouse, trackpad, keyboard, clipboard, audio and energy, plus screenshots, screen recording and dynamic wallpapers, all in your menu bar.",

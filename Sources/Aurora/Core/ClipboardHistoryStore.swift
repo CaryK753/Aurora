@@ -60,6 +60,26 @@ final class ClipboardHistoryStore {
         db = connection
     }
 
+    /// One token per UI query. The progress handler is installed only on its private read connection.
+    final class ReadCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var flag = false
+        var isCancelled: Bool { lock.withLock { flag } }
+        func cancel() { lock.withLock { flag = true } }
+    }
+
+    func withCancellableRead<T>(_ token: ReadCancellation, _ body: () throws -> T) throws -> T {
+        guard !token.isCancelled else { throw CancellationError() }
+        return try withExtendedLifetime(token) {
+            sqlite3_progress_handler(db, 16, { ptr in
+                guard let ptr else { return 0 }
+                return Unmanaged<ReadCancellation>.fromOpaque(ptr).takeUnretainedValue().isCancelled ? 1 : 0
+            }, Unmanaged.passUnretained(token).toOpaque())
+            defer { sqlite3_progress_handler(db, 0, nil, nil) }
+            return try body()
+        }
+    }
+
     private static func configureReader(_ db: OpaquePointer) throws {
         try configureSQL(db, "PRAGMA cache_size=-1024")
         sqlite3_busy_timeout(db, 150)
@@ -135,7 +155,8 @@ final class ClipboardHistoryStore {
         }.first
     }
 
-    func page(query needle: String, filter: ClipFilter, pinnedFirst: Bool, limit: Int, offset: Int) throws -> [ClipItem] {
+    func page(query needle: String, filter: ClipFilter, pinnedFirst: Bool, limit: Int, offset: Int,
+              onlyPinned: Bool = false) throws -> [ClipItem] {
         let kind: String
         switch filter {
         case .all: kind = "1"
@@ -146,10 +167,12 @@ final class ClipboardHistoryStore {
         case .file: kind = "kind='file'"
         case .color: kind = "kind='color'"
         }
+        // Shortcut lookups must not search unpinned bodies just to discard their rows.
+        let pin = onlyPinned && filter != .pinned ? " AND pinned=1" : ""
         let search = needle.isEmpty ? "" : " AND (clip_contains(preview,?1) OR clip_contains(body,?1) OR clip_contains(color,?1))"
         let bindings: [Value] = (needle.isEmpty ? [] : [.text(needle)]) + [.int(limit), .int(offset)]
         let order = (pinnedFirst ? "pinned DESC, " : "") + Self.newest
-        return try query("SELECT \(Self.columns) FROM clips WHERE \(kind)\(search) ORDER BY \(order) LIMIT ? OFFSET ?", bindings) {
+        return try query("SELECT \(Self.columns) FROM clips WHERE \(kind)\(pin)\(search) ORDER BY \(order) LIMIT ? OFFSET ?", bindings) {
             try Self.item($0, full: false)
         }
     }
