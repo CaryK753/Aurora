@@ -60,6 +60,26 @@ final class ClipboardHistoryStore {
         db = connection
     }
 
+    /// One token per UI query. The progress handler is installed only on its private read connection.
+    final class ReadCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var flag = false
+        var isCancelled: Bool { lock.withLock { flag } }
+        func cancel() { lock.withLock { flag = true } }
+    }
+
+    func withCancellableRead<T>(_ token: ReadCancellation, _ body: () throws -> T) throws -> T {
+        guard !token.isCancelled else { throw CancellationError() }
+        return try withExtendedLifetime(token) {
+            sqlite3_progress_handler(db, 16, { ptr in
+                guard let ptr else { return 0 }
+                return Unmanaged<ReadCancellation>.fromOpaque(ptr).takeUnretainedValue().isCancelled ? 1 : 0
+            }, Unmanaged.passUnretained(token).toOpaque())
+            defer { sqlite3_progress_handler(db, 0, nil, nil) }
+            return try body()
+        }
+    }
+
     private static func configureReader(_ db: OpaquePointer) throws {
         try configureSQL(db, "PRAGMA cache_size=-1024")
         sqlite3_busy_timeout(db, 150)
