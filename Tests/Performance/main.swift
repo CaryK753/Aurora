@@ -253,3 +253,5 @@ MainActor.assumeIsolated {
     precondition(published == ["newest","reopened"] && !composed.current.contains("pending"))
     print("PASS: invalidated frame renders cannot reopen a closed editor or discard newer edits")
 }
+
+try MainActor.assumeIsolated { try checkEditorPNGSaves() }

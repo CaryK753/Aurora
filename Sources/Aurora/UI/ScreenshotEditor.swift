@@ -147,6 +147,7 @@ struct ScreenshotEditorView: View {
     private weak var window: EditorWindow?
 
     @State private var annotations: [Annotation] = []
+    @StateObject private var pngSaver = EditorPNGSaver()
     /// 快照式撤销 / 重做：移动、删除也能撤销
     @State private var undoStack: [[Annotation]] = []
     @State private var redoStack: [[Annotation]] = []
@@ -438,6 +439,7 @@ struct ScreenshotEditorView: View {
             .buttonStyle(.plain)
 
             .keyboardShortcut("s", modifiers: .command)
+            .disabled(pngSaver.isSaving)
 
             Button {
                 copyToPasteboard()
@@ -719,6 +721,7 @@ struct ScreenshotEditorView: View {
     }
 
     private func save() {
+        guard !pngSaver.isSaving else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         let formatter = DateFormatter()
@@ -726,18 +729,25 @@ struct ScreenshotEditorView: View {
         panel.nameFieldStringValue = "Aurora 截图 \(formatter.string(from: Date())).png"
         panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard let composed = renderComposed(),
-              let png = NSBitmapImageRep(cgImage: composed).representation(using: .png, properties: [:]) else {
+        guard let composed = renderComposed() else {
             NSAlert(error: CocoaError(.fileWriteUnknown)).runModal()
             return
         }
-        do { try png.write(to: url, options: .atomic) }
-        catch {
-            NSAlert(error: error).runModal()
-            return
+        // Snapshot annotations on the main actor. Subsequent editing/closing must not alter the file.
+        pngSaver.save(composed, to: url) { [weak window] result in
+            switch result {
+            case .success:
+                auroraDelegate?.state.showToast(TF("已保存 · %@", url.lastPathComponent), symbol: "square.and.arrow.down.fill")
+                NotificationService.shared.notifyScreenshotSaved(name: url.lastPathComponent)
+            case .failure(let error):
+                if let window, window.isVisible {
+                    NSAlert(error: error).beginSheetModal(for: window)
+                } else {
+                    auroraDelegate?.state.showToast(error.localizedDescription, symbol: "exclamationmark.triangle.fill")
+                    NotificationService.shared.post(title: TN("截图保存失败"), body: error.localizedDescription)
+                }
+            }
         }
-        auroraDelegate?.state.showToast(TF("已保存 · %@", url.lastPathComponent), symbol: "square.and.arrow.down.fill")
-        NotificationService.shared.notifyScreenshotSaved(name: url.lastPathComponent)
     }
 
     private func applyFrame(_ frame: DeviceFrame) {
