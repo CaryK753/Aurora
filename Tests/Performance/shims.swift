@@ -9,3 +9,9 @@ final class NotificationService {
     func refresh() {}
     func request() async -> Bool { false }
 }
+
+import CoreGraphics
+struct DeviceFrame: Sendable { let id: String }
+enum ScreenshotService {
+    static func compose(image: CGImage, frame: DeviceFrame) -> CGImage? { image }
+}

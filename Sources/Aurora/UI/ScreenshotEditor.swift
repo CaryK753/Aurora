@@ -11,6 +11,13 @@ import SwiftUI
 // MARK: - 窗口
 
 final class EditorWindow: NSWindow {
+    let frameRenderer = EditorFrameRenderer()
+
+    override func close() {
+        frameRenderer.invalidate()
+        super.close()
+    }
+
     init(image: CGImage, chooseFrame: Bool = false) {
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let maxW = screen.width * 0.82
@@ -137,7 +144,7 @@ struct TextItem: Identifiable {
 
 struct ScreenshotEditorView: View {
     let image: CGImage
-    private weak var window: NSWindow?
+    private weak var window: EditorWindow?
 
     @State private var annotations: [Annotation] = []
     /// 快照式撤销 / 重做：移动、删除也能撤销
@@ -160,7 +167,7 @@ struct ScreenshotEditorView: View {
     /// 高斯模糊底图（首次用到模糊工具时生成）
     @State private var blurred: CGImage?
 
-    init(image: CGImage, window: NSWindow, chooseFrame: Bool = false) {
+    init(image: CGImage, window: EditorWindow, chooseFrame: Bool = false) {
         _showImportedFramePicker = State(initialValue: chooseFrame)
         self.image = image
         self.window = window
@@ -214,7 +221,10 @@ struct ScreenshotEditorView: View {
                 strokeWidth: strokeWidth,
                 annotations: annotations,
                 draft: draft,
-                onDraft: { draft = $0 },
+                onDraft: { next in
+                    if draft == nil, next != nil { window?.frameRenderer.invalidate() }
+                    draft = next
+                },
                 onCommit: { annotation in
                     pushHistory()
                     annotations.append(annotation)
@@ -234,6 +244,7 @@ struct ScreenshotEditorView: View {
                             kind: .counter, points: [point], color: color, width: strokeWidth, number: next
                         )))
                     } else {
+                        window?.frameRenderer.invalidate()
                         pendingTextPoint = point
                         draftText = ""
                     }
@@ -571,12 +582,7 @@ struct ScreenshotEditorView: View {
         Button {
             showFramePicker = false
             showImportedFramePicker = false
-            // 远程外壳第一次用要先把大图下下来，下不到就保持原样
-            Task {
-                if ScreenshotService.shared.needsDownload(frame),
-                   await ScreenshotService.shared.ensureDownloaded(frame) == false { return }
-                applyFrame(frame)
-            }
+            applyFrame(frame)
         } label: {
             HStack(spacing: 8) {
                 if let thumb = ScreenshotService.shared.thumbnail(frame) {
@@ -635,6 +641,7 @@ struct ScreenshotEditorView: View {
 
     /// 每次改动前压入当前快照；移动、删除同样可撤销
     private func pushHistory() {
+        window?.frameRenderer.invalidate()
         undoStack.append(annotations)
         if undoStack.count > 60 { undoStack.removeFirst() }
         redoStack = []
@@ -642,6 +649,7 @@ struct ScreenshotEditorView: View {
 
     private func undo() {
         guard let previous = undoStack.popLast() else { return }
+        window?.frameRenderer.invalidate()
         redoStack.append(annotations)
         annotations = previous
         selectedID = nil
@@ -649,6 +657,7 @@ struct ScreenshotEditorView: View {
 
     private func redo() {
         guard let next = redoStack.popLast() else { return }
+        window?.frameRenderer.invalidate()
         undoStack.append(annotations)
         annotations = next
     }
@@ -732,15 +741,21 @@ struct ScreenshotEditorView: View {
     }
 
     private func applyFrame(_ frame: DeviceFrame) {
-        guard let composed = renderComposed() else { return }
-        guard let framed = ScreenshotService.compose(image: composed, frame: frame) else { return }
-        annotations = []
-        undoStack = []
-        redoStack = []
-        selectedID = nil
-        // 用带壳结果替换编辑内容
-        window?.close()
-        ScreenshotSession.shared.presentEditor(image: framed)
+        guard let window else { return }
+        let renderer = window.frameRenderer
+        // Reserve the selection before awaiting a download; an older download must never win.
+        let ticket = renderer.begin()
+        Task { @MainActor [weak window] in
+            if ScreenshotService.shared.needsDownload(frame),
+               !(await ScreenshotService.shared.ensureDownloaded(frame)) { return }
+            guard renderer.isCurrent(ticket), window?.isVisible == true,
+                  let composed = renderComposed() else { return }
+            renderer.submit(composed, frame: frame, ticket: ticket) { [weak window] framed in
+                guard let window, window.isVisible else { return }
+                window.close()
+                ScreenshotSession.shared.presentEditor(image: framed)
+            }
+        }
     }
 
     /// 首次使用模糊工具时生成高斯模糊底图（CIGaussianBlur，边缘不泛白）
