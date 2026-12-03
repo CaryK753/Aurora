@@ -210,3 +210,5 @@ MainActor.assumeIsolated {
 
 try MainActor.assumeIsolated { try checkSearchPaging(in: directory) }
 try MainActor.assumeIsolated { try checkRichCapture(in: directory) }
+
+try checkParagraphHTML()

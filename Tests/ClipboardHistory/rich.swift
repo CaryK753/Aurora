@@ -58,6 +58,24 @@ func checkRichCapture(in directory: URL) throws {
     check("existing RTF wins over HTML and is saved byte-for-byte without a plain flavor",
           service.rtfData(for: service.recentItems[0]) == original)
 
+    let beforeMixed = service.historyCount
+    gate.suspend()
+    copy(html("<p><strong>fast</strong> <em>paragraph</em></p>"))
+    copy(html("<p>before</p><p style='color:#ff0000'>red <a href='https://example.invalid/style'>link</a></p>"))
+    copy(nil, plain: "mixed barrier")
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+    check("both paragraph and complex conversions wait for the attachment queue", service.historyCount == beforeMixed)
+    gate.resume(); wait { service.recentItems.first?.text == "mixed barrier" }
+    let mixed = service.recentItems
+    let styled = NSAttributedString(rtf: service.rtfData(for: mixed[1])!, documentAttributes: nil)!
+    let red = (styled.string as NSString).range(of: "red").location
+    let url = (styled.string as NSString).range(of: "link").location
+    let ink = (styled.attribute(.foregroundColor, at: red, effectiveRange: nil) as? NSColor)?.usingColorSpace(.sRGB)
+    check("mixed fast/native/plain FIFO keeps the entire styled document, not just its supported prefix",
+          mixed[2].text == "fast paragraph" && mixed[1].text == "before\nred link"
+          && (ink?.redComponent ?? 0) > 0.98 && (ink?.greenComponent ?? 1) < 0.02
+          && styled.attribute(.link, at: url, effectiveRange: nil) != nil)
+
     let startCount = service.historyCount, startFiles = try files().count
     gate.suspend()
     check("test ignore rule applies", service.addIgnorePattern("do-not-record"))

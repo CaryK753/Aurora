@@ -87,7 +87,7 @@ struct ClipboardTextSnapshot: Sendable {
     fileprivate func prepareRichText(item: ClipItem, directory: URL) throws -> ClipItem? {
         let preferred = plain.flatMap(acceptedText)
         if plain != nil, preferred == nil { return nil }
-        let bytes = rtf ?? html.flatMap(ClipboardHTMLImport.rtf)
+        let bytes = rtf ?? html.flatMap { ClipboardParagraphHTML.rtf($0) ?? ClipboardHTMLImport.rtf($0) }
         guard let text = preferred ?? bytes.flatMap({ NSAttributedString(rtf: $0, documentAttributes: nil)?.string })
             .flatMap(acceptedText) else { return nil }
         var result = textItem(item, text)
