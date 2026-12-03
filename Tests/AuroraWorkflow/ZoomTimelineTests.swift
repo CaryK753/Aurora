@@ -28,13 +28,27 @@ final class ZoomTimelineTests: XCTestCase {
     }
 
     @MainActor
-    func testExistingImageCanBeImportedAndFramed() throws {
-        let frame = try XCTUnwrap(ScreenshotService.shared.defaultFrame)
+    func testExistingImageCanBeImportedAndFramed() async throws {
+        // The runner's display may recommend a downloadable frame. This is an offline
+        // import/render test: require a known bundled frame rather than skipping a missing PNG.
+        let frame = try XCTUnwrap(ScreenshotService.shared.frames.first { $0.id == "macbook-pro-14-space-black" })
         let source = try XCTUnwrap(ScreenshotService.resourceURL(frame.id + ".png"))
         let image = try XCTUnwrap(ScreenshotService.importImage(source))
-        let result = try XCTUnwrap(ScreenshotService.compose(image: image, frame: frame))
+        let reference = try XCTUnwrap(ScreenshotService.compose(image: image, frame: frame))
+        let renderer = EditorFrameRenderer()
+        let ticket = renderer.begin()
+        var delivered: CGImage?
+        renderer.submit(image, frame: frame, ticket: ticket) { delivered = $0 }
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(15))
+        while delivered == nil, clock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(renderer.isCurrent(ticket))
+        let result = try XCTUnwrap(delivered)
         XCTAssertEqual(result.width, frame.pixelWidth)
         XCTAssertEqual(result.height, frame.pixelHeight)
+        let originalBytes = try XCTUnwrap(reference.dataProvider?.data) as Data
+        let renderedBytes = try XCTUnwrap(result.dataProvider?.data) as Data
+        XCTAssertTrue(originalBytes == renderedBytes, "Background framing must preserve every pixel")
     }
 
     @MainActor
