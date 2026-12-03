@@ -5,5 +5,5 @@ dir="$(mktemp -d)"
 trap 'find "$dir" -mindepth 1 -maxdepth 1 -type f -delete; rmdir "$dir"' EXIT
 cd "$root"
 swiftc -O -swift-version 5 Sources/Aurora/Core/{BackgroundSnapshot,ClipboardService,ClipboardHistoryStore,ClipboardCapture}.swift Sources/Aurora/Debug.swift \
-    Sources/Aurora/UI/ClipboardSearchDebounce.swift Tests/ClipboardHistory/{shims,paging,main}.swift -lsqlite3 -o "$dir/clipboard-test"
+    Sources/Aurora/UI/ClipboardSearchDebounce.swift Tests/ClipboardHistory/{shims,paging,rich,main}.swift -lsqlite3 -o "$dir/clipboard-test"
 "$dir/clipboard-test" "$dir"

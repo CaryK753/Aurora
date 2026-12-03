@@ -5,7 +5,7 @@ import ImageIO
 
 struct ClipboardCapture: Sendable {
     enum Attachment: Sendable {
-        case png(Data), tiff(Data), rtf(Data)
+        case png(Data), tiff(Data), richText(ClipboardTextSnapshot)
 
         @MainActor static func image(from board: NSPasteboard) -> Self? {
             let options = [kCGImageSourceShouldCache: false] as CFDictionary
@@ -31,11 +31,8 @@ struct ClipboardCapture: Sendable {
         var result = item
         let bytes: Data
         switch attachment {
-        case .rtf(let data):
-            let name = item.id.uuidString + ".rtf"
-            try data.write(to: rtfDir.appendingPathComponent(name), options: .atomic)
-            result.rtfFile = name
-            return result
+        case .richText(let snapshot):
+            return try snapshot.prepareRichText(item: item, directory: rtfDir)
         case .png(let data):
             bytes = data // do not re-encode or strip metadata
         case .tiff(let data):
@@ -51,8 +48,7 @@ struct ClipboardCapture: Sendable {
     }
 }
 
-/// Capture alternate representations while the pasteboard generation is valid. In particular,
-/// don't import HTML on the main thread unless we actually need the TIFF's fallback.
+/// Snapshot representations and the ignore policy before the pasteboard changes ownership.
 struct ClipboardTextSnapshot: Sendable {
     private var color: String?
     private var plain: String?
@@ -80,23 +76,72 @@ struct ClipboardTextSnapshot: Sendable {
             item.kind = .color; item.colorHex = color; item.text = color
             return ClipboardCapture(item: item)
         }
-        var rich = rtf
-        if rich == nil, let html, let a = NSAttributedString(html: html, documentAttributes: nil), a.length > 0 {
-            rich = a.rtf(from: NSRange(location: 0, length: a.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+        if rtf != nil || html != nil {
+            return ClipboardCapture(item: item, attachment: .richText(self))
         }
-        let text = (plain ?? rich.flatMap { NSAttributedString(rtf: $0, documentAttributes: nil)?.string } ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let text = plain.flatMap(acceptedText) else { return nil }
+        return ClipboardCapture(item: textItem(item, text))
+    }
+
+    /// Runs in the same serial FIFO as image preparation. Never reread the pasteboard here.
+    fileprivate func prepareRichText(item: ClipItem, directory: URL) throws -> ClipItem? {
+        let preferred = plain.flatMap(acceptedText)
+        if plain != nil, preferred == nil { return nil }
+        let bytes = rtf ?? html.flatMap(ClipboardHTMLImport.rtf)
+        guard let text = preferred ?? bytes.flatMap({ NSAttributedString(rtf: $0, documentAttributes: nil)?.string })
+            .flatMap(acceptedText) else { return nil }
+        var result = textItem(item, text)
+        // If import fails, the original plain representation is still a valid fallback.
+        guard let bytes, !bytes.isEmpty else { return result }
+        let name = item.id.uuidString + ".rtf"
+        try bytes.write(to: directory.appendingPathComponent(name), options: .atomic)
+        result.kind = .rich; result.rtfFile = name; result.byteCount += bytes.count
+        return result
+    }
+
+    private func acceptedText(_ value: String) -> String? {
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         let range = NSRange(text.startIndex..., in: text)
         for pattern in ignoredPatterns {
             if let regex = try? NSRegularExpression(pattern: pattern), regex.firstMatch(in: text, range: range) != nil { return nil }
         }
+        return text
+    }
+
+    private func textItem(_ seed: ClipItem, _ text: String) -> ClipItem {
+        var item = seed
         item.text = text; item.byteCount = text.utf8.count
-        if let rich, !rich.isEmpty {
-            item.kind = .rich; item.byteCount += rich.count
-            return ClipboardCapture(item: item, attachment: .rtf(rich))
-        }
         item.kind = text.hasPrefix("http://") || text.hasPrefix("https://") ? .link : .text
-        return ClipboardCapture(item: item)
+        return item
+    }
+}
+
+/// The AppKit HTML importer needs a main run loop. Use macOS's document converter on
+/// its own process main thread, not Aurora's. No shell, document files or external resources.
+private enum ClipboardHTMLImport {
+    static func rtf(_ html: Data) -> Data? {
+        guard !html.isEmpty else { return nil }
+        let process = Process(), input = Pipe(), output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/textutil")
+        process.arguments = ["-format", "html", "-convert", "rtf", "-stdin", "-stdout",
+                             "-noload", "-nostore", "-strip"]
+        process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.nullDevice
+        let writer = input.fileHandleForWriting, reader = output.fileHandleForReading
+        guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else { return nil }
+        do { try process.run() } catch { return nil }
+        // Drain stdout while feeding stdin: both can exceed a pipe's capacity.
+        DispatchQueue.global(qos: .utility).async {
+            defer { try? writer.close() }
+            do { try writer.write(contentsOf: html) }
+            catch { if process.isRunning { process.terminate() } }
+        }
+        let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15, execute: timeout)
+        defer { timeout.cancel(); try? reader.close() }
+        let bytes = try? reader.readToEnd()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0, let bytes, !bytes.isEmpty else { return nil }
+        return bytes
     }
 }
