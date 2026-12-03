@@ -69,12 +69,12 @@ struct GlassCard<Content: View>: View {
             .background {
                 RoundedRectangle(cornerRadius: corner, style: .continuous)
                     .fill(fill)
+                    .shadow(color: .black.opacity(scheme == .dark ? 0.10 : 0.04), radius: 8, x: 0, y: 4)
             }
             .overlay {
                 RoundedRectangle(cornerRadius: corner, style: .continuous)
                     .strokeBorder(stroke, lineWidth: 0.8)
             }
-            .shadow(color: .black.opacity(scheme == .dark ? 0.10 : 0.04), radius: 8, x: 0, y: 4)
     }
 
     /// 两种外观共用同一套半透明白叠加：卡片始终是玻璃上的一层薄雾，而不是实心白块
