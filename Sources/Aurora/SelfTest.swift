@@ -1748,18 +1748,64 @@ enum SelfTest {
     static func aiScan() -> Int32 {
         let service = AIUsageService()
         var waited = 0
-        while service.isScanning || service.providers.isEmpty, waited < 60 {
+        while service.isScanning || service.quotaRefreshing, waited < 100 {
             RunLoop.main.run(until: Date().addingTimeInterval(0.2))
             waited += 1
         }
-        print("本周合计 \(Fmt.tokens(service.weekTotal)) · 今日 \(Fmt.tokens(service.todayTotal))")
+        print("本周合计 \(Fmt.tokens(service.weekTotal)) · 今日 \(Fmt.tokens(service.todayTotal)) · API 等价 \(String(format: "$%.2f", service.costTotal))")
         for provider in service.providers {
-            let quota = provider.quotaWindows
-                .map { "\($0.label) \(Int($0.usedPercent))%" }
-                .joined(separator: " / ")
-            print("· \(provider.name) [\(provider.source == .localLog ? "data" : "detect")] week=\(provider.weekTokens) today=\(provider.todayTokens) sessions=\(provider.sessionCount) \(quota) \(provider.note ?? "")")
+            if provider.accounts.isEmpty {
+                print("· \(provider.name) [detect] \(provider.displayNote ?? "")")
+                continue
+            }
+            for account in provider.accounts {
+                let quota = account.quotaWindows
+                    .map { "\($0.label) \(Int($0.usedPercent))%" }
+                    .joined(separator: " / ")
+                print("· \(provider.name) [\(account.displayName)] week=\(account.week.total) (in \(account.week.input) out \(account.week.output) cacheR \(account.week.cacheRead) cacheW \(account.week.cacheWrite)) today=\(account.today.total) sessions=\(account.sessions) \(quota) \(account.quotaSource ?? "") \(account.quotaError ?? "")")
+            }
         }
         return service.withData.isEmpty ? 1 : 0
+    }
+
+    /// 打印网络环境检测与服务连通性（开发用）
+    static func networkEnvironmentCheck() -> Int32 {
+        let service = NetworkEnvironmentService()
+        Task { await service.check(proxyPort: nil, viaProxy: false, force: true) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        var waited = 0
+        while (service.isChecking || (service.report == nil && service.error == nil)) && waited < 300 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            waited += 1
+        }
+        Task { await service.testServices(proxyPort: nil) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        waited = 0
+        while (service.isTestingServices || service.connectivity.isEmpty
+               || service.connectivity.allSatisfy({ $0.state == .pending })) && waited < 300 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            waited += 1
+        }
+        if let report = service.report {
+            print("出口 IP \(report.ip) · \(report.geo.country) \(report.geo.city) · \(report.kind.rawValue) · 纯净度 \(report.purityScore) (\(report.grade.rawValue))")
+            print("  ISP: \(report.geo.isp) · ASN: \(report.geo.asn) · 类型依据: \(report.kindDetail)")
+            for factor in report.factors {
+                print("  · \(factor.reason) \(factor.delta) \(factor.detail ?? "")")
+            }
+            for item in report.reports {
+                let flags = [item.isDatacenter ? "机房" : nil, item.isProxy ? "代理" : nil,
+                             item.isVPN ? "VPN" : nil, item.isTor ? "Tor" : nil, item.isMobile ? "移动" : nil]
+                    .compactMap { $0 }.joined(separator: "/")
+                print("  [\(item.ok ? "ok" : "fail")] \(item.source) \(flags) \(item.note ?? "") \(item.details.joined(separator: " · "))")
+            }
+        } else {
+            print("环境检测失败：\(service.error ?? "未知错误")")
+        }
+        print("服务连通性 \(service.connectivity.filter { $0.state == .ok }.count)/\(service.connectivity.count)")
+        for item in service.connectivity {
+            print("  · \(item.name) [\(item.state.rawValue)] \(item.statusCode.map(String.init) ?? "-") \(item.latencyMs.map { "\($0)ms" } ?? "-") \(item.note ?? "")")
+        }
+        return service.report == nil ? 1 : 0
     }
 
     /// 打印外部设备（开发用）

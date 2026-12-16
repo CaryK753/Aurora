@@ -1,21 +1,16 @@
 import Foundation
 
 enum CursorUsageScanner {
-    nonisolated static func scan() -> AIProviderUsage {
+    /// Cursor 的 Agent 会话日志没有 token 数，只能给出会话数量；配额需靠 CodexBar CLI 等方式获取。
+    nonisolated static func scanAccount(now: Date = Date()) -> AIAccountUsage {
         let manager = FileManager.default
         let root = manager.homeDirectoryForCurrentUser.appendingPathComponent(".cursor/projects")
         let appPath = "/Applications/Cursor.app"
-        var usage = AIProviderUsage(
-            id: "cursor",
-            name: "Cursor",
-            symbol: "cursorarrow.rays",
-            bundleID: "com.todesktop.230313mzl4w4u92",
-            appPath: appPath,
-            installed: manager.fileExists(atPath: appPath) || manager.fileExists(atPath: root.path)
-        )
-        guard usage.installed else { return usage }
+        var account = AIAccountUsage(id: "cursor|local", providerID: "cursor", label: T("本机"),
+                                     configDir: root.path, isDefault: true)
+        guard manager.fileExists(atPath: appPath) || manager.fileExists(atPath: root.path) else { return account }
 
-        let cutoff = Date().addingTimeInterval(-8 * 86_400)
+        let cutoff = now.addingTimeInterval(-8 * 86_400)
         let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey]
         let enumerator = manager.enumerator(at: root, includingPropertiesForKeys: keys,
                                             options: [.skipsHiddenFiles, .skipsPackageDescendants])
@@ -25,14 +20,14 @@ enum CursorUsageScanner {
                   values.isRegularFile == true else { return false }
             return (values.contentModificationDate ?? .distantPast) >= cutoff
         }
-        usage.sessionCount = files.count
-        usage.lastActive = files.compactMap {
+        account.sessions = files.count
+        account.lastActive = files.compactMap {
             try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-        }.compactMap { $0 }.max()
-        usage.sourceNote = T("本地 Agent 会话日志")
-        usage.note = files.isEmpty
+        }.max()
+        account.localSourceNote = T("本地 Agent 会话日志")
+        account.note = files.isEmpty
             ? T("尚未发现 Cursor Agent 会话")
-            : TF("近 7 天 %d 个 Agent 会话 · 本地日志未提供 token 数", files.count)
-        return usage
+            : TF("近 7 天 %d 个 Agent 会话 · 本地日志不含 token 数", files.count)
+        return account
     }
 }

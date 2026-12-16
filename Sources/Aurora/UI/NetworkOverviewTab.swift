@@ -13,6 +13,7 @@ struct NetworkOverviewTab: View {
     var body: some View {
         VStack(spacing: 12) {
             NetworkGroupCard(system: system, metrics: metrics)
+            NetworkChainCard(system: system)
             NetworkSubscriptionsCard(system: system)
             NetworkTailscaleCard(service: tailscale, system: system)
             NetworkAdvancedCard(system: system)
@@ -211,6 +212,187 @@ private struct NetworkGroupCard: View {
         if failed { return T("超时") }
         guard let delay else { return "—" }
         return "\(delay) ms"
+    }
+}
+
+// MARK: - 链式代理
+
+private struct NetworkChainCard: View {
+    @ObservedObject var system: SystemProxyService
+
+    private var chain: ProxyChainSettings { system.profile.settings.proxyChain }
+    private var isManual: Bool { system.profile.settings.source == "manual" }
+    private var nodes: [ProxyNode] { isManual ? [] : system.nodes }
+    private var availableRelays: [ProxyNode] {
+        nodes.filter { $0.name != system.selectedNode && !chain.relays.contains($0.name) }
+    }
+    private var hopsText: String {
+        var hops = chain.relays
+        if !system.selectedNode.isEmpty { hops.append(system.selectedNode) }
+        return hops.joined(separator: " → ")
+    }
+    private var chainIssue: String? {
+        guard chain.enabled, !isManual else { return nil }
+        if chain.relays.isEmpty { return T("链式代理至少需要一个前置节点") }
+        if let issue = ProxyChainPlanner.issue(settings: system.profile.settings,
+                                               subscription: system.profile.subscription) {
+            return NetworkProxyLocalization.text(issue)
+        }
+        return nil
+    }
+
+    var body: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    SectionLabel(text: T("链式代理"), symbol: "link")
+                    Spacer()
+                    Text(chain.enabled && !isManual ? T("已启用") : T("未启用"))
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(chain.enabled && !isManual ? AnyShapeStyle(AuroraTheme.accent) : AnyShapeStyle(.tertiary))
+                    AuroraToggle(isOn: Binding(
+                        get: { chain.enabled && !isManual },
+                        set: { system.profile.settings.proxyChain.enabled = $0 }
+                    ))
+                    .disabled(isManual)
+                    .opacity(isManual ? 0.45 : 1)
+                }
+                Text(T("让当前出口节点先经过前置节点再出站（入口 → … → 出口），由内核用 dialer-proxy 串联。修改后需恢复原代理再重新应用。"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if isManual {
+                    Text(T("手动节点模式只有单一节点，暂不支持链式代理；请使用订阅节点。"))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if chain.enabled {
+                    VStack(spacing: 4) {
+                        ForEach(Array(chain.relays.enumerated()), id: \.offset) { index, relay in
+                            HStack(spacing: 7) {
+                                Text("\(index + 1)")
+                                    .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(AuroraTheme.accent)
+                                    .frame(width: 16, height: 16)
+                                    .background(Circle().fill(AuroraTheme.accent.opacity(0.14)))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(T("前置节点")).font(.system(size: 8)).foregroundStyle(.tertiary)
+                                    Text(relay)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer(minLength: 4)
+                                Button { moveRelay(index, by: -1) } label: {
+                                    Image(systemName: "arrow.up").font(.system(size: 9))
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(index == 0 ? AnyShapeStyle(Color.secondary.opacity(0.3)) : AnyShapeStyle(Color.secondary))
+                                .disabled(index == 0)
+                                .help(T("上移"))
+                                Button { moveRelay(index, by: 1) } label: {
+                                    Image(systemName: "arrow.down").font(.system(size: 9))
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(index == chain.relays.count - 1
+                                                 ? AnyShapeStyle(Color.secondary.opacity(0.3)) : AnyShapeStyle(Color.secondary))
+                                .disabled(index == chain.relays.count - 1)
+                                .help(T("下移"))
+                                Button { removeRelay(at: index) } label: {
+                                    Image(systemName: "trash").font(.system(size: 9))
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.secondary)
+                                .help(T("移除前置节点"))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.035)))
+                        }
+                        HStack(spacing: 7) {
+                            Image(systemName: "arrow.down.to.line")
+                                .font(.system(size: 9))
+                                .foregroundStyle(AuroraTheme.ok)
+                                .frame(width: 16)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(T("出口节点")).font(.system(size: 8)).foregroundStyle(.tertiary)
+                                Text(system.selectedNode.isEmpty ? T("未选择节点") : system.selectedNode)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(AuroraTheme.ok)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer(minLength: 4)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(AuroraTheme.ok.opacity(0.07)))
+                    }
+
+                    HStack(spacing: 8) {
+                        Menu {
+                            if availableRelays.isEmpty {
+                                Text(T("没有可添加的节点"))
+                            } else {
+                                ForEach(availableRelays) { node in
+                                    Button(node.name) { addRelay(node.name) }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "plus").font(.system(size: 9, weight: .bold))
+                                Text(T("添加前置节点")).font(.system(size: 10.5, weight: .medium))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .disabled(availableRelays.isEmpty)
+
+                        if !chain.relays.isEmpty {
+                            Text(TF("链路：%@", hopsText))
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 0)
+                    }
+
+                    if let chainIssue {
+                        Text(chainIssue)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text(T("前置节点自身仍是普通节点，出口节点会在写入配置时补上 dialer-proxy；节点测速仍按直连延迟显示。"))
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func addRelay(_ name: String) {
+        guard name != system.selectedNode, !system.profile.settings.proxyChain.relays.contains(name) else { return }
+        system.profile.settings.proxyChain.relays.append(name)
+    }
+
+    private func removeRelay(at index: Int) {
+        guard system.profile.settings.proxyChain.relays.indices.contains(index) else { return }
+        system.profile.settings.proxyChain.relays.remove(at: index)
+    }
+
+    private func moveRelay(_ index: Int, by delta: Int) {
+        let relays = system.profile.settings.proxyChain.relays
+        let target = index + delta
+        guard relays.indices.contains(index), relays.indices.contains(target) else { return }
+        system.profile.settings.proxyChain.relays.swapAt(index, target)
     }
 }
 

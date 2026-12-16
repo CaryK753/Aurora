@@ -9,7 +9,7 @@ import SwiftUI
 
 struct NetworkView: View {
     enum Tab: String, CaseIterable, Identifiable {
-        case overview, connections, rules, logs
+        case overview, connections, rules, logs, detect
         var id: String { rawValue }
         var title: String {
             switch self {
@@ -17,6 +17,7 @@ struct NetworkView: View {
             case .connections: return T("连接")
             case .rules: return T("规则")
             case .logs: return T("日志")
+            case .detect: return T("检测")
             }
         }
         var symbol: String {
@@ -25,6 +26,7 @@ struct NetworkView: View {
             case .connections: return "arrow.left.arrow.right"
             case .rules: return "list.bullet.rectangle"
             case .logs: return "text.alignleft"
+            case .detect: return "checkmark.shield"
             }
         }
     }
@@ -34,6 +36,7 @@ struct NetworkView: View {
     @ObservedObject private var metrics: ProxyMetricsService
     @ObservedObject private var tunnel: NetworkTunnelService
     @ObservedObject private var tailscale: TailscaleService
+    @ObservedObject private var environment: NetworkEnvironmentService
     @AppStorage("network.implementation") private var implementation = "system"
     /// 离屏预览用：AURORA_NETWORK_TAB=connections 时直接打开对应分页。
     @State private var tab: Tab = Tab(rawValue: ProcessInfo.processInfo.environment["AURORA_NETWORK_TAB"] ?? "") ?? .overview
@@ -44,6 +47,7 @@ struct NetworkView: View {
         self.metrics = state.systemProxy.metrics
         self.tunnel = state.network
         self.tailscale = state.tailscale
+        self.environment = state.networkEnvironment
     }
 
     var body: some View {
@@ -63,6 +67,8 @@ struct NetworkView: View {
                     NetworkRulesTab(system: system, metrics: metrics)
                 case .logs:
                     NetworkLogsTab(metrics: metrics)
+                case .detect:
+                    NetworkEnvironmentTab(system: system, service: environment)
                 }
             }
         }
@@ -264,13 +270,16 @@ private struct NetworkTabBar: View {
     var logs: Int
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 3) {
             ForEach(NetworkView.Tab.allCases) { tab in
                 let active = selection == tab
                 Button { withAnimation(.smooth(duration: 0.2)) { selection = tab } } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: tab.symbol).font(.system(size: 9.5, weight: .semibold))
-                        Text(tab.title).font(.system(size: 11, weight: active ? .semibold : .regular))
+                    HStack(spacing: 3) {
+                        Image(systemName: tab.symbol).font(.system(size: 9, weight: .semibold))
+                        Text(tab.title)
+                            .font(.system(size: 10.5, weight: active ? .semibold : .regular))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                         if tab == .connections, connections > 0 {
                             Text("\(connections)")
                                 .font(.system(size: 8.5, weight: .semibold))

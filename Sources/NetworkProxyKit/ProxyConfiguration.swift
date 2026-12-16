@@ -56,10 +56,27 @@ public enum ProxyConfiguration {
         }
 
         var proxies: [[String: Any]] = []
+        // 链式代理只对代理模式生效；先做完校验，避免生成到一半才发现链路不可用。
+        let chainPlan: ProxyChainPlan?
+        if settings.mode != .direct {
+            chainPlan = try ProxyChainPlanner.plan(settings: settings, subscription: subscription)
+        } else {
+            chainPlan = nil
+        }
         // 重名节点会让 mihomo 直接拒绝整份配置；订阅里重复命名很常见，这里按名字去重。
         var seen = Set<String>()
         for item in subscription.nodes where seen.insert(item.name).inserted {
-            if let dictionary = try? item.dictionary() { proxies.append(dictionary) }
+            guard var dictionary = try? item.dictionary() else { continue }
+            if let chainPlan, item.name == chainPlan.exitNode {
+                dictionary["dialer-proxy"] = chainPlan.exitDialer
+            }
+            proxies.append(dictionary)
+        }
+        if let chainPlan {
+            for extra in chainPlan.extraProxies {
+                guard let name = extra["name"] as? String, seen.insert(name).inserted else { continue }
+                proxies.append(extra)
+            }
         }
         if let tailscalePort, seen.insert(tailscaleName).inserted {
             proxies.append(["name": tailscaleName, "type": "socks5", "server": "127.0.0.1",

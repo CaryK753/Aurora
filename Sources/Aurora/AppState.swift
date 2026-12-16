@@ -174,6 +174,7 @@ final class AppState: ObservableObject {
     let audio = AudioService()
     let network = NetworkTunnelService()
     let systemProxy = SystemProxyService()
+    let networkEnvironment = NetworkEnvironmentService()
     let tailscale = TailscaleService()
     let storage = StorageService()
     let appInventory = AppInventoryService()

@@ -159,6 +159,23 @@ enum DevPreview {
                 waitUntil(timeout: 90) { state.devCleanup.lastScan != nil && !state.devCleanup.isFindingProjects }
             }
         }
+        if module == "ai" {
+            // AI 用量扫描在后台线程读日志，配额查询还要等 CLI 返回
+            waitUntil(timeout: 30) { state.ai.lastScan != nil && !state.ai.isScanning }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            waitUntil(timeout: 30) { !state.ai.quotaRefreshing }
+        }
+        if module == "network", ProcessInfo.processInfo.environment["AURORA_NETWORK_TAB"] == "detect" {
+            if state.networkEnvironment.report == nil {
+                Task { await state.networkEnvironment.check(proxyPort: nil, viaProxy: false, force: false) }
+            }
+            Task { await state.networkEnvironment.testServices(proxyPort: nil) }
+            waitUntil(timeout: 40) {
+                !state.networkEnvironment.isBusy && state.networkEnvironment.report != nil
+                    && !state.networkEnvironment.connectivity.isEmpty
+                    && !state.networkEnvironment.connectivity.allSatisfy { $0.state == .pending }
+            }
+        }
         if appearance == "light" {
             NSApp.appearance = NSAppearance(named: .aqua)
         } else if appearance == "dark" {

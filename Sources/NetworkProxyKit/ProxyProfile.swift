@@ -197,6 +197,9 @@ public struct ProxySettings: Codable {
     /// 下载测速用的地址。
     public var speedTestURL = "https://speed.cloudflare.com/__down?bytes=20000000"
 
+    /// 链式代理：当前出口节点先经过这些前置节点（入口在前）。
+    public var proxyChain = ProxyChainSettings()
+
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
@@ -205,6 +208,7 @@ public struct ProxySettings: Codable {
         case subscriptionRefreshHours, groupType, testURL, healthCheckSeconds, tolerance
         case ruleSets, routeTailscale, tailscaleDomains
         case manualKind, manualHost, manualPort, speedTestURL
+        case proxyChain
     }
 
     /// 逐项 decodeIfPresent：合成解码器遇到缺字段会直接抛错，老配置就会整份失效。
@@ -236,6 +240,7 @@ public struct ProxySettings: Codable {
         manualHost = try c.decodeIfPresent(String.self, forKey: .manualHost) ?? defaults.manualHost
         manualPort = try c.decodeIfPresent(Int.self, forKey: .manualPort) ?? defaults.manualPort
         speedTestURL = try c.decodeIfPresent(String.self, forKey: .speedTestURL) ?? defaults.speedTestURL
+        proxyChain = try c.decodeIfPresent(ProxyChainSettings.self, forKey: .proxyChain) ?? defaults.proxyChain
     }
 }
 

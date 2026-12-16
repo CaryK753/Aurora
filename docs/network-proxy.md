@@ -22,7 +22,7 @@
 
 - **多份订阅**：可以同时保存多份，切换哪一份就只换节点池，不再互相覆盖。每份订阅单独设置更新周期（关闭 / 6 小时 / 每天 / 3 天）。
 - **来源**：URL 下载（HTTP / HTTPS，5 MB、60 秒上限，检查状态码）、本地配置文件（Clash YAML / JSON、Shadowrocket、Base64、常见分享链接）。下载失败不会替换原节点。
-- **协议**：SS（含 SIP002 与旧版 Base64）、SSR、VMess、VLESS、Trojan、HTTP(S)、SOCKS5、Hysteria2、TUIC，含常用 TLS、WebSocket、gRPC 与 Reality 参数。外部 provider、脚本、代理链、策略组不导入；Surge 作为后续兼容项。
+- **协议**：SS（含 SIP002 与旧版 Base64）、SSR、VMess、VLESS、Trojan、HTTP(S)、SOCKS5、Hysteria2、TUIC，含常用 TLS、WebSocket、gRPC 与 Reality 参数。外部 provider、脚本、订阅里自带的代理链、策略组不导入（需要链式代理可在「概览 › 链式代理」里用当前节点自行组合）；Surge 作为后续兼容项。
 - **手动节点**：不走订阅时直接填 SOCKS5 / HTTP 主机与端口，应用时写进内核配置。
 - **测速**：节点列表显示延迟（走内核实测，失败显示超时）；「下载测速」通过当前策略真实下载一段数据算 Mbit/s，失败只报错，不改配置。
 
@@ -37,6 +37,15 @@
 - **故障转移（fallback）**：优先用列表里第一个可用节点，连不上才换下一个。
 
 订阅商常用「剩余流量 / 到期时间 / 官网 / 套餐」这类条目展示信息，它们会被识别成伪节点：留在列表里可见，但不会自动选中，也不会进策略组。
+
+## 链式代理
+
+在「概览 › 链式代理」里可以给当前选中的出口节点加一串前置节点（入口 → … → 出口）：
+
+- 启用后，内核配置会给出口节点补上 `dialer-proxy`，指向最后一跳前置节点；多个前置节点时会为除入口外的每一跳生成一个隐藏副本（`aurora-chain-<序号>-<原名>`）并逐级串联，策略组里仍然只有原始节点名，选中的出口节点不变。
+- 入口节点直接出站；前置节点自身仍是普通节点，节点列表里的延迟测试仍按直连路径测量，不代表整条链路的真实延迟。
+- 前置节点必须来自当前节点列表且不能重复、不能与出口节点相同；手动节点只有单个节点，暂不支持链式代理。订阅更新或切换节点时，已失效或与出口冲突的前置节点会被自动清理。
+- 修改链路后需要先恢复原代理再重新应用才会生效；写入前会通过内核的 `-t` 校验整份配置。
 
 ## 规则
 
@@ -56,6 +65,21 @@
 **规则集**：填一个 Clash 风格的 `domain` / `ipcidr` / `classical` 规则地址，按小时更新，落成内核的 rule-provider；命中的流量可选直连或代理。
 
 **规则测试**：输入域名与端口，按当前规则顺序算出命中的那一条与最终策略。IP 规则要看解析结果、规则集内容在文件里、进程规则要真实进程——这三类会在结果里列为「本地无法判断」，不做猜测。
+
+## 网络环境检测
+
+「检测」分页检测当前出口（代理运行时可选择经本机代理或直连）：
+
+- **出口 IP 与归属**：通过 ipify / icanhazip / Cloudflare trace 获取出口 IP，再向多个公开数据库查询归属、ISP、ASN 与组织，逐项展示每个来源的结果：
+  - `ip-api.com`：归属地、ISP、ASN、`proxy` / `hosting` / `mobile`（免 Key，HTTP，45 次/分钟，非商用免费端点）；
+  - `ipwho.is`：归属地、ASN、ISP（免 Key，HTTPS，用于交叉校验）；
+  - `ipapi.is`：机房 / VPN / 代理 / Tor / 滥用分 / 公司类型（免 Key 30 次/天只返回归属与 ownership；填写免费 API Key 后 1000 次/天返回完整检测字段）；
+  - `proxycheck.io`：代理 / VPN / 风险分 0–100（免 Key 100 次/天，免费 Key 1000 次/天）；
+  - `Scamalytics`：公开查询页上的欺诈分 0–100（页面结构变化或触发防护时自动跳过）。
+- **IP 类型**：综合各源标记与 ASN/ISP 关键词，归为机房 / 数据中心、住宅宽带、商业 / 企业、移动网络、教育网络、政府机构、代理 / VPN 出口或未分类，并单独列出机房、代理、VPN、Tor、移动标签。公开免费源对住宅代理的识别能力有限，结果只代表这些数据库的口径。
+- **纯净度评分**：Aurora 自有的综合分（0–100，越高越干净，分优秀 / 良好 / 一般 / 较差 / 差），每条扣分都在「评分构成」里列出：机房属性 −25、Tor −45、VPN −20、代理 −25、滥用分按百分比折算（最多 −30）、proxycheck 风险分 ×0.3（最多 −30）、欺诈分 ×0.45（最多 −45）、黑名单每项 −5（最多 −20）。它不是任何厂商的官方评级，不同数据库结论可能互相矛盾。
+- **主流服务连通性**：通过当前路径并发访问 OpenAI API、ChatGPT、Anthropic API、Claude、Google、Gemini、YouTube、GitHub、Netflix、Telegram、X、TikTok、Spotify 与百度、哔哩哔哩、微信，记录 HTTP 状态与延迟；对返回 401/403 的 API 会结合响应体区分「需要鉴权但可达」与「地区受限」。结果受目标站点风控与地区策略影响，仅作参考。
+- **缓存与额度**：IP 画像按 IP 缓存 6 小时（`~/Library/Application Support/Aurora/Network/environment-cache.json`，0600，最多 12 条），同一 IP 重复检测不会反复消耗免费额度；API Key 可选，保存在本机偏好设置中，未填写时使用免 Key 接口。服务连通性每次打开该页或点击「重新测试」时重新探测，不落盘。
 
 ## 仪表盘数据
 
@@ -87,7 +111,9 @@
 
 ```sh
 swift build
-swift test --filter 'SubscriptionTests|RoutingTests|DownloadTests|DashboardTests|TailscaleTests|ControllerClientTests'
+swift test --filter 'SubscriptionTests|RoutingTests|DownloadTests|DashboardTests|TailscaleTests|ControllerClientTests|ChainAndEnvironmentTests'
+swift test --disable-sandbox --filter 'AIUsageTests'
+./.build/debug/Aurora --net-check   # 用真实公开数据源跑一次环境检测与连通性
 bash Tests/SystemProxy/run.sh
 bash Tests/NetworkProxyKit/run-integration.sh
 
@@ -106,5 +132,7 @@ AURORA_CONTROLLER_SOCKET=/path/to/ctl.sock swift test --filter testRealEngineSmo
 - 规则测试是本地近似：不解析域名、不读规则集文件、不看真实进程。
 - 地址归属（APNIC）不是物理位置保证；CDN 和地址迁移会影响判定。
 - DNS 设置只作用于内核内部的域名解析，不改写 macOS DNS。
+- 链式代理依赖内核的 `dialer-proxy`：仅对当前选中的出口节点生效，前置节点延迟测速不代表链路延迟；手动单节点模式不支持。
+- 网络环境检测依赖第三方公开接口的可用性与口径，免费额度有限且可能变动；住宅代理 / 未知 VPN 无法被现有免费数据源完整识别，纯净度只是 Aurora 的综合估算，不代表任何厂商的官方评级。检测结果会随出口 IP 的 Anycast/NAT 调度与数据库更新而变化。
 
 参考：[mihomo 配置文档](https://wiki.metacubex.one/en/config/)、[固定版本及校验值](https://github.com/MetaCubeX/mihomo/releases/expanded_assets/v1.19.34)、[Tailscale CLI](https://tailscale.com/kb/1080/cli)、[Yams](https://github.com/jpsim/Yams)。第三方声明见 `Resources/NetworkThirdPartyNotices.txt`。

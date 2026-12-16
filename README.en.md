@@ -30,8 +30,8 @@ Aurora is a native macOS menu bar utility built with SwiftUI and AppKit. Open th
 | **Input devices** | Adjust mouse, trackpad and keyboard settings; configure supported Logitech devices; test keys and use keyboard cleaning mode. |
 | **Input & productivity** | Manage input sources and phrases; practice German, French, Spanish and Italian layouts; search and pin clipboard history; customize Finder context menus. |
 | **Capture & desktop** | Capture and annotate screens or windows; record your screen; use video, GIF or generated dynamic wallpapers. |
-| **Network & security** | Manage system proxy settings, subscriptions, groups and rules; use Tailscale; encrypt files and folders from Finder. |
-| **Maintenance & more** | Clean storage, manage apps and development artifacts, keep your Mac awake, and view locally recorded AI usage for supported tools. |
+| **Network & security** | Manage system proxy settings, subscriptions, groups, rules and proxy chains; check exit IP ownership, type, IP quality and service connectivity; use Tailscale; encrypt files and folders from Finder. |
+| **Maintenance & more** | Clean storage, manage apps and development artifacts, keep your Mac awake, and query official quotas for Codex, Claude Code and more via local CLIs or existing logins (multi-account), with deduplicated local log stats and API-equivalent cost estimates. |
 
 Input methods, screen recording and networking are marked **Beta**. Availability depends on your macOS version, hardware, permissions and build configuration. See the [network documentation](docs/network-proxy.md) for supported features and limitations.
 

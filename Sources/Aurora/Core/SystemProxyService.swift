@@ -166,6 +166,7 @@ final class SystemProxyService: ObservableObject {
             if !usable.contains(where: { $0.name == previous }) {
                 profile.settings.selectedNode = usable.first?.name ?? ""
             }
+            sanitizeChain()
         }
         configureSubscriptionTimer()
     }
@@ -202,10 +203,23 @@ final class SystemProxyService: ObservableObject {
 
     func selectNode(_ name: String) {
         profile.settings.selectedNode = name
+        sanitizeChain()
         guard hasBackup, metrics.live else { return }
         Task {
             try? await metrics.select(node: name)
             status = T("已切换节点") + " · \(name)"
+        }
+    }
+
+    /// 订阅更新或切换节点后，把已经不存在 / 与出口冲突的前置节点从链路里清掉。
+    private func sanitizeChain() {
+        guard !profile.settings.proxyChain.relays.isEmpty else { return }
+        let names = Set(nodes.map(\.name))
+        let cleaned = profile.settings.proxyChain.relays.filter {
+            names.contains($0) && $0 != profile.settings.selectedNode
+        }
+        if cleaned != profile.settings.proxyChain.relays {
+            profile.settings.proxyChain.relays = cleaned
         }
     }
 
@@ -442,6 +456,7 @@ final class SystemProxyService: ObservableObject {
             profile.settings.selectedNode = usable.first?.name ?? ""
             if save { try? ProxyProfileStorage.save(profile, to: profileURL) }
         }
+        sanitizeChain()
     }
 
     private func downloadMainland() async throws {

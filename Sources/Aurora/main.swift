@@ -546,6 +546,12 @@ if CommandLine.arguments.contains("--ai-scan") {
     exit(code)
 }
 
+if CommandLine.arguments.contains("--net-check") {
+    var code: Int32 = 0
+    MainActor.assumeIsolated { code = SelfTest.networkEnvironmentCheck() }
+    exit(code)
+}
+
 if CommandLine.arguments.contains("--ext-devices") {
     var code: Int32 = 0
     MainActor.assumeIsolated { code = SelfTest.externalDevices() }
